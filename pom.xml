@@ -65,6 +65,12 @@
              <version>4.78.1</version>
         </dependency>
 
+<!-- Spring Security for login and authentication -->
+        <dependency>
+           <groupId>org.springframework.boot</groupId>
+           <artifactId>spring-boot-starter-security</artifactId>
+        </dependency>
+
     </dependencies>
 
     <build>

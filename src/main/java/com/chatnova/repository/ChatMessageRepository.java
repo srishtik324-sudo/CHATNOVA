@@ -1,8 +1,11 @@
+
 package com.chatnova.repository;
 
 import com.chatnova.model.ChatMessage;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
+
+import java.util.List;
 
 @Repository
 public class ChatMessageRepository {
@@ -13,14 +16,37 @@ public class ChatMessageRepository {
         this.jdbcTemplate = jdbcTemplate;
     }
 
-    public int save(ChatMessage message) {
-
-        String sql = "INSERT INTO chat_messages (user_message, bot_response) VALUES (?, ?)";
+    public int save(long conversationId, ChatMessage message) {
+        String sql = """
+            INSERT INTO chat_messages
+                (conversation_id, user_message, bot_response)
+            VALUES (?, ?, ?)
+            """;
 
         return jdbcTemplate.update(
-                sql,
-                message.getUserMessage(),
-                message.getBotResponse()
+            sql,
+            conversationId,
+            message.getUserMessage(),
+            message.getBotResponse()
         );
+    }
+
+    public List<ChatMessage> findByConversationId(long conversationId) {
+        String sql = """
+            SELECT id, user_message, bot_response
+            FROM chat_messages
+            WHERE conversation_id = ?
+            ORDER BY id ASC
+            """;
+
+        return jdbcTemplate.query(sql, (rs, rowNum) -> {
+            ChatMessage message = new ChatMessage(
+                rs.getString("user_message"),
+                rs.getString("bot_response")
+            );
+
+            message.setId(rs.getInt("id"));
+            return message;
+        }, conversationId);
     }
 }

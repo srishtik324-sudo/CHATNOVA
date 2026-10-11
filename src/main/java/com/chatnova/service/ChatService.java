@@ -1,7 +1,8 @@
+
 package com.chatnova.service;
 
 public interface ChatService {
 
-    String getResponse(String message);
+    String getResponse(long conversationId, String message);
 
 }

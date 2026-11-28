@@ -31,6 +31,15 @@ public class ChatMessageRepository {
         );
     }
 
+    public int deleteByConversationId(long conversationId) {
+        String sql = """
+            DELETE FROM chat_messages
+            WHERE conversation_id = ?
+            """;
+
+        return jdbcTemplate.update(sql, conversationId);
+    }
+
     public List<ChatMessage> findByConversationId(long conversationId) {
         String sql = """
             SELECT id, user_message, bot_response

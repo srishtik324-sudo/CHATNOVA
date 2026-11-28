@@ -81,7 +81,7 @@ public class ChatServlet extends HttpServlet {
             }
 
             String reply = chatService.getResponse(
-                    conversationId, message.trim());
+                    userId, conversationId, message.trim());
 
             response.getWriter().write(reply);
 

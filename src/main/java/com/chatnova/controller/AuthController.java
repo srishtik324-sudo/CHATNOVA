@@ -4,6 +4,7 @@ package com.chatnova.controller;
 import com.chatnova.model.AppUser;
 import com.chatnova.repository.AppUserRepository;
 
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpSession;
 
 import org.springframework.http.HttpStatus;
@@ -77,10 +78,11 @@ public class AuthController {
         );
     }
 
-    // LOGIN AND CREATE SESSION
+    // LOGIN AND CREATE SECURE SESSION
     @PostMapping("/login")
     public ResponseEntity<?> login(
             @RequestBody Map<String, String> body,
+            HttpServletRequest request,
             HttpSession session) {
 
         String email = body.getOrDefault("email", "")
@@ -99,7 +101,10 @@ public class AuthController {
             );
         }
 
-        // Store the logged-in user's details in the session
+        // Change session ID after successful authentication
+        request.changeSessionId();
+
+        // Store logged-in user's details
         session.setAttribute("userId", user.get().getId());
         session.setAttribute("userName", user.get().getName());
         session.setAttribute("userEmail", user.get().getEmail());

@@ -32,6 +32,8 @@ let currentConversationId = null;
 let sendingMessage = false;
 let creatingConversation = false;
 
+
+// AUTHENTICATION
 function showAuthMessage(message, isError = true) {
     authMessage.textContent = message;
     authMessage.style.color = isError ? "#b42318" : "#26734d";
@@ -40,9 +42,7 @@ function showAuthMessage(message, isError = true) {
 async function readResponse(response) {
     const text = await response.text();
 
-    if (!text) {
-        return {};
-    }
+    if (!text) return {};
 
     try {
         return JSON.parse(text);
@@ -51,16 +51,47 @@ async function readResponse(response) {
     }
 }
 
+
+// CSRF SECURITY
+function getCsrfToken() {
+    const cookie = document.cookie
+        .split(";")
+        .map(item => item.trim())
+        .find(item => item.startsWith("XSRF-TOKEN="));
+
+    if (!cookie) return null;
+
+    return decodeURIComponent(
+        cookie.substring("XSRF-TOKEN=".length)
+    );
+}
+
 async function apiRequest(url, options = {}) {
-    const response = await fetch(url, {
-        credentials: "same-origin",
-        ...options,
-        headers: {
-            ...(options.body instanceof FormData
-                ? {}
-                : {}),
-            ...(options.headers || {})
+    const method = (options.method || "GET").toUpperCase();
+
+    const headers = {
+        ...(options.headers || {})
+    };
+
+    const safeMethods = ["GET", "HEAD", "OPTIONS", "TRACE"];
+
+    if (!safeMethods.includes(method)) {
+        const csrfToken = getCsrfToken();
+
+        if (!csrfToken) {
+            throw new Error(
+                "Security token missing. Please refresh the page and try again."
+            );
         }
+
+        headers["X-XSRF-TOKEN"] = csrfToken;
+    }
+
+    const response = await fetch(url, {
+        ...options,
+        method,
+        credentials: "same-origin",
+        headers
     });
 
     const data = await readResponse(response);
@@ -80,6 +111,7 @@ function setAuthMode(mode) {
 
     loginTab.classList.toggle("active", !isSignup);
     signupTab.classList.toggle("active", isSignup);
+
     nameField.hidden = !isSignup;
     nameInput.required = isSignup;
 
@@ -129,22 +161,20 @@ authForm.addEventListener("submit", async (event) => {
             ? "/api/auth/signup"
             : "/api/auth/login";
 
-        const data = await apiRequest(endpoint, {
+        await apiRequest(endpoint, {
             method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
+            headers: { "Content-Type": "application/json" },
             body: JSON.stringify(body)
         });
 
         if (authMode === "signup") {
+            setAuthMode("login");
+            passwordInput.value = "";
+
             showAuthMessage(
                 "Account created! Please log in.",
                 false
             );
-
-            setAuthMode("login");
-            passwordInput.value = "";
         } else {
             await loadCurrentUser();
         }
@@ -154,6 +184,7 @@ authForm.addEventListener("submit", async (event) => {
         );
     } finally {
         authSubmit.disabled = false;
+
         authSubmit.textContent = authMode === "signup"
             ? "Create my account"
             : "Log in to CHATNOVA";
@@ -161,12 +192,11 @@ authForm.addEventListener("submit", async (event) => {
 });
 
 function showApp() {
-    if (!currentUser) {
-        return;
-    }
+    if (!currentUser) return;
 
     userName.textContent = currentUser.name || "User";
     userEmail.textContent = currentUser.email || "";
+
     userAvatar.textContent =
         (currentUser.name || "U").charAt(0).toUpperCase();
 
@@ -176,13 +206,19 @@ function showApp() {
 
 async function loadCurrentUser() {
     currentUser = await apiRequest("/api/auth/me");
+
     showApp();
 
     await refreshHistory();
-    await startNewChat();
+
+    currentConversationId = null;
+    showWelcomePanel();
 }
 
+
+// WELCOME SCREEN
 function showWelcomePanel() {
+    removeTypingIndicator();
     chatBox.innerHTML = "";
 
     const panel = document.createElement("div");
@@ -229,10 +265,7 @@ function showWelcomePanel() {
         const icon = document.createElement("span");
         icon.textContent = emoji;
 
-        button.append(
-            icon,
-            document.createTextNode(" " + label)
-        );
+        button.append(icon, document.createTextNode(" " + label));
 
         button.addEventListener("click", () => {
             messageInput.value = prompt;
@@ -246,51 +279,258 @@ function showWelcomePanel() {
     chatBox.appendChild(panel);
 }
 
+
+// MARKDOWN FORMATTING
+function renderInlineMarkdown(text, parent) {
+    const pattern =
+        /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/[^)\s]+)\))/g;
+
+    let lastIndex = 0;
+    let match;
+
+    while ((match = pattern.exec(text)) !== null) {
+        parent.appendChild(
+            document.createTextNode(
+                text.slice(lastIndex, match.index)
+            )
+        );
+
+        const token = match[0];
+        let element;
+
+        if (token.startsWith("`")) {
+            element = document.createElement("code");
+            element.textContent = token.slice(1, -1);
+
+        } else if (token.startsWith("**")) {
+            element = document.createElement("strong");
+            element.textContent = token.slice(2, -2);
+
+        } else if (token.startsWith("*")) {
+            element = document.createElement("em");
+            element.textContent = token.slice(1, -1);
+
+        } else {
+            element = document.createElement("a");
+            element.textContent = match[2];
+            element.href = match[3];
+            element.target = "_blank";
+            element.rel = "noopener noreferrer";
+        }
+
+        parent.appendChild(element);
+        lastIndex = pattern.lastIndex;
+    }
+
+    parent.appendChild(
+        document.createTextNode(text.slice(lastIndex))
+    );
+}
+
+function renderMarkdown(container, text) {
+    const lines = String(text)
+        .replace(/\r\n/g, "\n")
+        .split("\n");
+
+    let codeBlock = null;
+    let list = null;
+    let listType = null;
+
+    function closeList() {
+        if (list) {
+            container.appendChild(list);
+            list = null;
+            listType = null;
+        }
+    }
+
+    lines.forEach((line) => {
+        if (line.trim().startsWith("```")) {
+            closeList();
+
+            if (!codeBlock) {
+                codeBlock = document.createElement("pre");
+
+                const code = document.createElement("code");
+                codeBlock.appendChild(code);
+            } else {
+                container.appendChild(codeBlock);
+                codeBlock = null;
+            }
+
+            return;
+        }
+
+        if (codeBlock) {
+            codeBlock.firstChild.textContent += line + "\n";
+            return;
+        }
+
+        const heading = line.match(/^(#{1,3})\s+(.+)$/);
+
+        if (heading) {
+            closeList();
+
+            const element = document.createElement(
+                "h" + heading[1].length
+            );
+
+            renderInlineMarkdown(heading[2], element);
+            container.appendChild(element);
+
+            return;
+        }
+
+        const bullet = line.match(/^\s*[-*]\s+(.+)$/);
+        const numbered = line.match(/^\s*\d+[.)]\s+(.+)$/);
+
+        if (bullet || numbered) {
+            const type = bullet ? "ul" : "ol";
+
+            if (listType !== type) {
+                closeList();
+
+                list = document.createElement(type);
+                listType = type;
+            }
+
+            const item = document.createElement("li");
+
+            renderInlineMarkdown(
+                (bullet || numbered)[1],
+                item
+            );
+
+            list.appendChild(item);
+            return;
+        }
+
+        closeList();
+
+        if (!line.trim()) return;
+
+        const paragraph = document.createElement("p");
+
+        renderInlineMarkdown(line, paragraph);
+        container.appendChild(paragraph);
+    });
+
+    closeList();
+
+    if (codeBlock) {
+        container.appendChild(codeBlock);
+    }
+}
+
+
+// ADD CHAT MESSAGES
 function addMessage(message, sender) {
     const messageDiv = document.createElement("div");
 
-    messageDiv.className =
-        "message " +
+    messageDiv.className = "message " +
         (sender === "user" ? "user-message" : "bot-message");
 
     const label = document.createElement("strong");
+
     label.textContent = sender === "user"
         ? "You:"
         : "CHATNOVA:";
 
-    const paragraph = document.createElement("p");
-    paragraph.textContent = message;
+    const content = document.createElement("div");
+    content.className = "message-content";
 
-    messageDiv.append(label, paragraph);
+    if (sender === "user") {
+        const paragraph = document.createElement("p");
+        paragraph.textContent = message;
+
+        content.appendChild(paragraph);
+    } else {
+        renderMarkdown(content, message);
+    }
+
+    messageDiv.append(label, content);
+
     chatBox.appendChild(messageDiv);
     chatBox.scrollTop = chatBox.scrollHeight;
 }
 
+
+// TYPING INDICATOR
+function showTypingIndicator() {
+    removeTypingIndicator();
+
+    const indicator = document.createElement("div");
+
+    indicator.id = "typingIndicator";
+    indicator.className =
+        "message bot-message typing-indicator";
+
+    indicator.setAttribute("role", "status");
+    indicator.setAttribute(
+        "aria-label",
+        "CHATNOVA is thinking"
+    );
+
+    const label = document.createElement("strong");
+    label.textContent = "CHATNOVA:";
+
+    const dots = document.createElement("span");
+    dots.className = "typing-dots";
+
+    for (let i = 0; i < 3; i++) {
+        dots.appendChild(document.createElement("span"));
+    }
+
+    indicator.append(label, dots);
+
+    chatBox.appendChild(indicator);
+    chatBox.scrollTop = chatBox.scrollHeight;
+}
+
+function removeTypingIndicator() {
+    document.getElementById("typingIndicator")?.remove();
+}
+
+
+// CONVERSATION HELPERS
 function getConversationId(item) {
-    return item.id ?? item.ID ?? item.Id;
+    return item?.id ?? item?.ID ?? item?.Id;
 }
 
 function getConversationTitle(item) {
-    return item.title ?? item.TITLE ?? "New Chat";
+    return item?.title ?? item?.TITLE ?? "New Chat";
 }
 
+function makeConversationTitle(message) {
+    const cleaned = message.replace(/\s+/g, " ").trim();
+
+    if (!cleaned) return "New Chat";
+
+    return cleaned.length > 45
+        ? cleaned.slice(0, 42).trimEnd() + "..."
+        : cleaned;
+}
+
+
+// CHAT HISTORY
 async function refreshHistory() {
-    if (!currentUser) {
-        return;
-    }
+    if (!currentUser) return;
 
     try {
-        const conversations = await apiRequest(
-            "/api/conversations"
-        );
+        const conversations = await apiRequest("/api/conversations");
 
         historyList.innerHTML = "";
 
-        if (!Array.isArray(conversations) ||
-            conversations.length === 0) {
+        if (
+            !Array.isArray(conversations) ||
+            conversations.length === 0
+        ) {
             const empty = document.createElement("p");
+
             empty.className = "history-empty";
-            empty.textContent = "Your conversations will appear here.";
+            empty.textContent =
+                "Your conversations will appear here.";
+
             historyList.appendChild(empty);
             return;
         }
@@ -298,82 +538,190 @@ async function refreshHistory() {
         conversations.forEach((conversation) => {
             const id = getConversationId(conversation);
 
-            if (id == null) {
-                return;
-            }
+            if (id == null) return;
+
+            const row = document.createElement("div");
+            row.className = "history-row";
 
             const button = document.createElement("button");
+
             button.type = "button";
             button.className = "history-item";
-            button.textContent = getConversationTitle(conversation);
+            button.textContent =
+                getConversationTitle(conversation);
+
             button.dataset.conversationId = String(id);
 
-            if (String(id) === String(currentConversationId)) {
+            if (
+                String(id) === String(currentConversationId)
+            ) {
                 button.classList.add("active");
             }
 
-            button.addEventListener("click", async () => {
-                await openConversation(id);
+            button.addEventListener("click", () => {
+                openConversation(id);
             });
 
-            historyList.appendChild(button);
+            const deleteButton =
+                document.createElement("button");
+
+            deleteButton.type = "button";
+            deleteButton.className = "history-delete";
+            deleteButton.textContent = "\u00d7";
+            deleteButton.title = "Delete conversation";
+
+            deleteButton.setAttribute(
+                "aria-label",
+                "Delete conversation"
+            );
+
+            deleteButton.addEventListener("click", (event) => {
+                event.stopPropagation();
+                deleteConversation(id);
+            });
+
+            row.append(button, deleteButton);
+            historyList.appendChild(row);
         });
+
     } catch (error) {
-        console.error("Unable to load chat history:", error);
+        console.error(
+            "Unable to load chat history:",
+            error
+        );
     }
 }
 
+
+// NEW CHAT
 async function startNewChat() {
-    if (!currentUser || creatingConversation) {
+    if (
+        !currentUser ||
+        sendingMessage ||
+        creatingConversation
+    ) {
         return;
     }
 
-    creatingConversation = true;
-    newChatBtn.disabled = true;
+    currentConversationId = null;
+    messageInput.value = "";
+
+    showWelcomePanel();
+
+    await refreshHistory();
+
+    sidebar?.classList.remove("sidebar-open");
+    messageInput.focus();
+}
+
+
+// DELETE CONVERSATION
+async function deleteConversation(conversationId) {
+    if (
+        !currentUser ||
+        sendingMessage ||
+        creatingConversation
+    ) {
+        return;
+    }
+
+    if (conversationId == null) return;
+
+    const confirmed = window.confirm(
+        "Delete this conversation? This cannot be undone."
+    );
+
+    if (!confirmed) return;
 
     try {
-        const conversation = await apiRequest(
-            "/api/conversations",
-            { method: "POST" }
+        await apiRequest(
+            `/api/conversations/${encodeURIComponent(conversationId)}`,
+            { method: "DELETE" }
         );
 
-        currentConversationId = getConversationId(conversation);
-
-        if (currentConversationId == null) {
-            throw new Error("Server did not return a conversation ID.");
+        if (
+            String(currentConversationId) ===
+            String(conversationId)
+        ) {
+            currentConversationId = null;
+            messageInput.value = "";
+            showWelcomePanel();
         }
 
-        showWelcomePanel();
-        messageInput.value = "";
         await refreshHistory();
 
-        sidebar.classList.remove("sidebar-open");
-        messageInput.focus();
+        sidebar?.classList.remove("sidebar-open");
+
     } catch (error) {
-        addMessage(
-            "Unable to create a new chat: " + error.message,
-            "bot"
+        window.alert(
+            error.message ||
+            "Unable to delete this conversation."
         );
-        console.error("New chat error:", error);
-    } finally {
-        creatingConversation = false;
-        newChatBtn.disabled = false;
+
+        console.error(
+            "Delete conversation error:",
+            error
+        );
     }
 }
 
-async function openConversation(conversationId) {
-    if (sendingMessage) {
+
+// CLEAR CHAT
+async function clearCurrentChat() {
+    if (
+        !currentUser ||
+        sendingMessage ||
+        creatingConversation
+    ) {
         return;
     }
 
+    if (currentConversationId == null) return;
+
+    const confirmed = window.confirm(
+        "Clear all messages from this conversation?"
+    );
+
+    if (!confirmed) return;
+
     try {
-         const messages = await apiRequest(
-         `/api/conversations/${encodeURIComponent(conversationId)}/messages`
+        await apiRequest(
+            `/api/conversations/${encodeURIComponent(currentConversationId)}/messages`,
+            { method: "DELETE" }
         );
 
+        messageInput.value = "";
+
+        showWelcomePanel();
+
+        await refreshHistory();
+
+    } catch (error) {
+        window.alert(
+            error.message || "Unable to clear this chat."
+        );
+
+        console.error(
+            "Clear chat error:",
+            error
+        );
+    }
+}
+
+
+// OPEN OLD CONVERSATION
+async function openConversation(conversationId) {
+    if (sendingMessage || creatingConversation) return;
+
+    try {
+        const messages = await apiRequest(
+            `/api/conversations/${encodeURIComponent(conversationId)}/messages`
+        );
 
         if (!Array.isArray(messages)) {
-            throw new Error("Unexpected chat history format.");
+            throw new Error(
+                "Unexpected chat history format."
+            );
         }
 
         currentConversationId = conversationId;
@@ -384,30 +732,48 @@ async function openConversation(conversationId) {
         } else {
             messages.forEach((item) => {
                 const userMessage =
-                    item.userMessage ?? item.user_message ?? "";
+                    item.userMessage ??
+                    item.user_message ??
+                    "";
 
                 const botResponse =
-                    item.botResponse ?? item.bot_response ?? "";
+                    item.botResponse ??
+                    item.bot_response ??
+                    "";
 
-                addMessage(userMessage, "user");
-                addMessage(botResponse, "bot");
+                if (userMessage) {
+                    addMessage(userMessage, "user");
+                }
+
+                if (botResponse) {
+                    addMessage(botResponse, "bot");
+                }
             });
         }
 
         messageInput.value = "";
+
         await refreshHistory();
 
-        sidebar.classList.remove("sidebar-open");
+        sidebar?.classList.remove("sidebar-open");
         messageInput.focus();
+
     } catch (error) {
         addMessage(
-            "Unable to open this conversation: " + error.message,
+            "Unable to open this conversation: " +
+            error.message,
             "bot"
         );
-        console.error("Open conversation error:", error);
+
+        console.error(
+            "Open conversation error:",
+            error
+        );
     }
 }
 
+
+// SEND MESSAGE
 chatForm.addEventListener("submit", (event) => {
     event.preventDefault();
     sendMessage();
@@ -416,57 +782,89 @@ chatForm.addEventListener("submit", (event) => {
 async function sendMessage() {
     const message = messageInput.value.trim();
 
-    if (!message || sendingMessage) {
+    if (
+        !message ||
+        sendingMessage ||
+        creatingConversation
+    ) {
         return;
     }
 
     if (!currentUser) {
-        showAuthMessage("Please log in to continue.");
+        showAuthMessage(
+            "Please log in to continue."
+        );
         return;
     }
 
     sendingMessage = true;
 
-    const welcomePanel = document.getElementById("welcomePanel");
-    welcomePanel?.remove();
+    document.getElementById("welcomePanel")?.remove();
 
     addMessage(message, "user");
+
     messageInput.value = "";
 
-    const sendButton = document.getElementById("sendBtn");
-    sendButton.disabled = true;
+    showTypingIndicator();
+
+    const sendButton =
+        document.getElementById("sendBtn");
+
+    if (sendButton) {
+        sendButton.disabled = true;
+    }
 
     try {
-        // Create a conversation if one is not selected.
         if (currentConversationId == null) {
+            creatingConversation = true;
+
             const conversation = await apiRequest(
                 "/api/conversations",
-                { method: "POST" }
+                {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json"
+                    },
+                    body: JSON.stringify({
+                        title: makeConversationTitle(message)
+                    })
+                }
             );
 
-            currentConversationId = getConversationId(conversation);
+            currentConversationId =
+                getConversationId(conversation);
 
             if (currentConversationId == null) {
                 throw new Error(
                     "Could not create a conversation. Please try again."
                 );
             }
+
+            await refreshHistory();
         }
 
-        const data = await apiRequest("/api/chat", {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
-                message,
-                conversationId: Number(currentConversationId)
-            })
-        });
+        const data = await apiRequest(
+            "/api/chat",
+            {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                    message,
+                    conversationId:
+                        Number(currentConversationId)
+                })
+            }
+        );
 
         if (data.reply == null) {
-            throw new Error("The server returned an empty reply.");
+            throw new Error(
+                "The server returned an empty reply."
+            );
         }
+
+        removeTypingIndicator();
 
         addMessage(String(data.reply), "bot");
 
@@ -475,7 +873,10 @@ async function sendMessage() {
         }
 
         await refreshHistory();
+
     } catch (error) {
+        removeTypingIndicator();
+
         addMessage(
             error.message ||
             "Server se connection nahi ho pa raha. Please try again.",
@@ -483,27 +884,49 @@ async function sendMessage() {
         );
 
         console.error("Chat error:", error);
+
     } finally {
+        removeTypingIndicator();
+
+        creatingConversation = false;
         sendingMessage = false;
-        sendButton.disabled = false;
+
+        if (sendButton) {
+            sendButton.disabled = false;
+        }
+
         messageInput.focus();
     }
 }
 
-clearBtn.addEventListener("click", startNewChat);
-newChatBtn.addEventListener("click", startNewChat);
 
+// BUTTON EVENTS
+clearBtn.addEventListener(
+    "click",
+    clearCurrentChat
+);
+
+newChatBtn.addEventListener(
+    "click",
+    startNewChat
+);
+
+
+// LOGOUT
 logoutBtn.addEventListener("click", async () => {
     try {
-        await apiRequest("/api/auth/logout", {
-            method: "POST"
-        });
+        await apiRequest(
+            "/api/auth/logout",
+            { method: "POST" }
+        );
+
     } catch (error) {
         console.error("Logout error:", error);
     }
 
     currentUser = null;
     currentConversationId = null;
+
     historyList.innerHTML = "";
     chatBox.innerHTML = "";
 
@@ -511,40 +934,77 @@ logoutBtn.addEventListener("click", async () => {
     authScreen.hidden = false;
 
     authForm.reset();
+
     setAuthMode("login");
 });
 
+
+// MOBILE SIDEBAR
 mobileMenuBtn.addEventListener("click", () => {
     sidebar.classList.toggle("sidebar-open");
 });
 
-// Restore an existing login session when the page is refreshed.
+document.addEventListener("click", (event) => {
+    if (window.innerWidth > 760 || !sidebar) {
+        return;
+    }
+
+    const clickedInsideSidebar =
+        sidebar.contains(event.target);
+
+    const clickedMenuButton =
+        mobileMenuBtn.contains(event.target);
+
+    if (
+        !clickedInsideSidebar &&
+        !clickedMenuButton
+    ) {
+        sidebar.classList.remove("sidebar-open");
+    }
+});
+
+document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+        sidebar?.classList.remove("sidebar-open");
+    }
+});
+
+window.addEventListener("resize", () => {
+    if (window.innerWidth > 760) {
+        sidebar?.classList.remove("sidebar-open");
+    }
+});
+
+
+// RESTORE LOGIN SESSION AFTER PAGE REFRESH
 (async function checkSession() {
     try {
-        const response = await fetch("/api/auth/me", {
-            credentials: "same-origin"
-        });
+        // Use apiRequest so the initial GET can receive
+        // the CSRF cookie from the Spring Security handler.
+        const currentUserData = await apiRequest("/api/auth/me");
 
-        if (response.ok) {
-            currentUser = await response.json();
-            showApp();
+        currentUser = currentUserData;
 
-            await refreshHistory();
+        showApp();
 
-            // Start a fresh chat on page load.
-            await startNewChat();
-        } else {
-            authScreen.hidden = false;
-            appScreen.hidden = true;
-        }
+        await refreshHistory();
+        await startNewChat();
+
     } catch (error) {
-        console.error("Session check error:", error);
+        currentUser = null;
 
         authScreen.hidden = false;
         appScreen.hidden = true;
 
-        showAuthMessage(
-            "Server se connect nahi ho pa raha. Please check that CHATNOVA is running."
-        );
+        if (
+            error.message &&
+            !error.message.includes("401") &&
+            !error.message.includes("Unauthorized")
+        ) {
+            console.error(
+                "Session check error:",
+                error
+            );
+        }
     }
 })();

@@ -49,7 +49,8 @@ public class ChatController {
 
         if (!(conversationIdObject instanceof Number)) {
             return ResponseEntity.badRequest()
-                    .body(Map.of("error", "A valid conversation ID is required."));
+                    .body(Map.of("error",
+                            "A valid conversation ID is required."));
         }
 
         String message = ((String) messageObject).trim();
@@ -59,12 +60,13 @@ public class ChatController {
         if (!conversationRepository.belongsToUser(
                 conversationId, userId)) {
             return ResponseEntity.status(403)
-                    .body(Map.of("error", "You cannot access this conversation."));
+                    .body(Map.of("error",
+                            "You cannot access this conversation."));
         }
 
         try {
             String reply = chatService.getResponse(
-                    conversationId, message);
+                    userId, conversationId, message);
 
             return ResponseEntity.ok(
                     Map.of(

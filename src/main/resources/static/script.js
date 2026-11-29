@@ -1,4 +1,5 @@
 
+
 const authScreen = document.getElementById("authScreen");
 const appScreen = document.getElementById("appScreen");
 
@@ -34,6 +35,7 @@ let creatingConversation = false;
 
 
 // AUTHENTICATION
+
 function showAuthMessage(message, isError = true) {
     authMessage.textContent = message;
     authMessage.style.color = isError ? "#b42318" : "#26734d";
@@ -53,6 +55,7 @@ async function readResponse(response) {
 
 
 // CSRF SECURITY
+
 function getCsrfToken() {
     const cookie = document.cookie
         .split(";")
@@ -217,6 +220,7 @@ async function loadCurrentUser() {
 
 
 // WELCOME SCREEN
+
 function showWelcomePanel() {
     removeTypingIndicator();
     chatBox.innerHTML = "";
@@ -281,6 +285,96 @@ function showWelcomePanel() {
 
 
 // MARKDOWN FORMATTING
+
+// Decode encoded characters returned by AI
+function decodeAIText(text) {
+    let result = String(text ?? "");
+
+    // Fix malformed encoded line breaks
+    result = result.replace(
+        /\\&#x6e;\s*\*&#x20;/gi,
+        "\n* "
+    );
+
+    result = result.replace(
+        /\\&#x6e;/gi,
+        "\n"
+    );
+
+    // Decode hexadecimal HTML entities
+    result = result.replace(
+        /&#x([0-9a-f]+);/gi,
+        (match, hex) => {
+            try {
+                return String.fromCodePoint(parseInt(hex, 16));
+            } catch {
+                return match;
+            }
+        }
+    );
+
+    // Decode decimal HTML entities
+    result = result.replace(
+        /&#([0-9]+);/g,
+        (match, decimal) => {
+            try {
+                return String.fromCodePoint(parseInt(decimal, 10));
+            } catch {
+                return match;
+            }
+        }
+    );
+
+    // Decode common named entities
+    const entities = {
+        "&amp;": "&",
+        "&quot;": '"',
+        "&apos;": "'",
+        "&lt;": "<",
+        "&gt;": ">",
+        "&nbsp;": " "
+    };
+
+    result = result.replace(
+        /&amp;|&quot;|&apos;|&lt;|&gt;|&nbsp;/gi,
+        entity => entities[entity.toLowerCase()] || entity
+    );
+
+    return result;
+}
+
+
+// Extract text from Gemini JSON if accidentally returned
+function extractAIText(text) {
+    const cleaned = decodeAIText(text).trim();
+
+    if (
+        cleaned.startsWith("{") &&
+        cleaned.includes('"candidates"')
+    ) {
+        try {
+            const json = JSON.parse(cleaned);
+            const parts = json.candidates?.[0]?.content?.parts;
+
+            if (Array.isArray(parts)) {
+                return parts
+                    .map(part => part.text || "")
+                    .filter(Boolean)
+                    .join("\n");
+            }
+        } catch (error) {
+            console.warn(
+                "Could not parse raw AI JSON:",
+                error
+            );
+        }
+    }
+
+    return cleaned;
+}
+
+
+// Render inline Markdown safely
 function renderInlineMarkdown(text, parent) {
     const pattern =
         /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/[^)\s]+)\))/g;
@@ -327,14 +421,20 @@ function renderInlineMarkdown(text, parent) {
     );
 }
 
+
+// Render complete Markdown response
 function renderMarkdown(container, text) {
-    const lines = String(text)
+    const cleanedText = extractAIText(text);
+
+    const lines = cleanedText
         .replace(/\r\n/g, "\n")
+        .replace(/\r/g, "\n")
         .split("\n");
 
     let codeBlock = null;
     let list = null;
     let listType = null;
+    let paragraphLines = [];
 
     function closeList() {
         if (list) {
@@ -344,8 +444,29 @@ function renderMarkdown(container, text) {
         }
     }
 
+    function closeParagraph() {
+        if (paragraphLines.length === 0) return;
+
+        const paragraph = document.createElement("p");
+
+        renderInlineMarkdown(
+            paragraphLines.join(" "),
+            paragraph
+        );
+
+        container.appendChild(paragraph);
+        paragraphLines = [];
+    }
+
+    function flushText() {
+        closeParagraph();
+        closeList();
+    }
+
     lines.forEach((line) => {
+        // Code block
         if (line.trim().startsWith("```")) {
+            closeParagraph();
             closeList();
 
             if (!codeBlock) {
@@ -366,10 +487,11 @@ function renderMarkdown(container, text) {
             return;
         }
 
+        // Headings
         const heading = line.match(/^(#{1,3})\s+(.+)$/);
 
         if (heading) {
-            closeList();
+            flushText();
 
             const element = document.createElement(
                 "h" + heading[1].length
@@ -381,10 +503,20 @@ function renderMarkdown(container, text) {
             return;
         }
 
-        const bullet = line.match(/^\s*[-*]\s+(.+)$/);
+        // Horizontal divider
+        if (/^\s*(---+|\*\*\*+)\s*$/.test(line)) {
+            flushText();
+            container.appendChild(document.createElement("hr"));
+            return;
+        }
+
+        // Bullet and numbered lists
+        const bullet = line.match(/^\s*[-*+]\s+(.+)$/);
         const numbered = line.match(/^\s*\d+[.)]\s+(.+)$/);
 
         if (bullet || numbered) {
+            closeParagraph();
+
             const type = bullet ? "ul" : "ol";
 
             if (listType !== type) {
@@ -405,16 +537,17 @@ function renderMarkdown(container, text) {
             return;
         }
 
+        // Empty line
+        if (!line.trim()) {
+            flushText();
+            return;
+        }
+
         closeList();
-
-        if (!line.trim()) return;
-
-        const paragraph = document.createElement("p");
-
-        renderInlineMarkdown(line, paragraph);
-        container.appendChild(paragraph);
+        paragraphLines.push(line.trim());
     });
 
+    closeParagraph();
     closeList();
 
     if (codeBlock) {
@@ -424,6 +557,7 @@ function renderMarkdown(container, text) {
 
 
 // ADD CHAT MESSAGES
+
 function addMessage(message, sender) {
     const messageDiv = document.createElement("div");
 
@@ -456,6 +590,7 @@ function addMessage(message, sender) {
 
 
 // TYPING INDICATOR
+
 function showTypingIndicator() {
     removeTypingIndicator();
 
@@ -493,6 +628,7 @@ function removeTypingIndicator() {
 
 
 // CONVERSATION HELPERS
+
 function getConversationId(item) {
     return item?.id ?? item?.ID ?? item?.Id;
 }
@@ -513,6 +649,7 @@ function makeConversationTitle(message) {
 
 
 // CHAT HISTORY
+
 async function refreshHistory() {
     if (!currentUser) return;
 
@@ -594,6 +731,7 @@ async function refreshHistory() {
 
 
 // NEW CHAT
+
 async function startNewChat() {
     if (
         !currentUser ||
@@ -616,6 +754,7 @@ async function startNewChat() {
 
 
 // DELETE CONVERSATION
+
 async function deleteConversation(conversationId) {
     if (
         !currentUser ||
@@ -667,6 +806,7 @@ async function deleteConversation(conversationId) {
 
 
 // CLEAR CHAT
+
 async function clearCurrentChat() {
     if (
         !currentUser ||
@@ -710,6 +850,7 @@ async function clearCurrentChat() {
 
 
 // OPEN OLD CONVERSATION
+
 async function openConversation(conversationId) {
     if (sendingMessage || creatingConversation) return;
 
@@ -774,6 +915,7 @@ async function openConversation(conversationId) {
 
 
 // SEND MESSAGE
+
 chatForm.addEventListener("submit", (event) => {
     event.preventDefault();
     sendMessage();
@@ -866,7 +1008,7 @@ async function sendMessage() {
 
         removeTypingIndicator();
 
-        addMessage(String(data.reply), "bot");
+        addMessage(extractAIText(data.reply), "bot");
 
         if (data.conversationId != null) {
             currentConversationId = data.conversationId;
@@ -901,6 +1043,7 @@ async function sendMessage() {
 
 
 // BUTTON EVENTS
+
 clearBtn.addEventListener(
     "click",
     clearCurrentChat
@@ -913,6 +1056,7 @@ newChatBtn.addEventListener(
 
 
 // LOGOUT
+
 logoutBtn.addEventListener("click", async () => {
     try {
         await apiRequest(
@@ -940,6 +1084,7 @@ logoutBtn.addEventListener("click", async () => {
 
 
 // MOBILE SIDEBAR
+
 mobileMenuBtn.addEventListener("click", () => {
     sidebar.classList.toggle("sidebar-open");
 });
@@ -977,10 +1122,9 @@ window.addEventListener("resize", () => {
 
 
 // RESTORE LOGIN SESSION AFTER PAGE REFRESH
+
 (async function checkSession() {
     try {
-        // Use apiRequest so the initial GET can receive
-        // the CSRF cookie from the Spring Security handler.
         const currentUserData = await apiRequest("/api/auth/me");
 
         currentUser = currentUserData;

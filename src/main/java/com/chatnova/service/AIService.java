@@ -263,7 +263,7 @@ public class AIService implements ChatService {
         for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
 
             try {
-                return geminiClient.post()
+                String result = geminiClient.post()
                         .uri("/v1beta/models/" + model
                                 + ":generateContent")
                         .header("x-goog-api-key", geminiApiKey)
@@ -286,6 +286,9 @@ public class AIService implements ChatService {
 
                             return body;
                         });
+
+                // FIX: Extract only the actual AI answer from Gemini JSON.
+                return extractGeminiText(result);
 
             } catch (GeminiHttpException e) {
 
@@ -320,6 +323,80 @@ public class AIService implements ChatService {
 
         throw new GeminiTemporaryException(
                 model + " failed after retries.");
+    }
+
+    // Extract plain answer text from Gemini API JSON response.
+    private String extractGeminiText(String responseBody) {
+
+        try {
+            JsonNode json = objectMapper.readTree(responseBody);
+
+            if (json.has("error")) {
+                throw new IllegalStateException(
+                        "Gemini API error: " +
+                        json.path("error").path("message").asText()
+                );
+            }
+
+            JsonNode parts = json
+                    .path("candidates")
+                    .path(0)
+                    .path("content")
+                    .path("parts");
+
+            if (!parts.isArray()) {
+                throw new IllegalStateException(
+                        "Gemini response did not contain answer text."
+                );
+            }
+
+            StringBuilder answer = new StringBuilder();
+
+            for (JsonNode part : parts) {
+
+                if (part.has("text")) {
+
+                    String text = part.path("text").asText("");
+
+                    if (!text.isBlank()) {
+
+                        if (answer.length() > 0) {
+                            answer.append("\n");
+                        }
+
+                        answer.append(text);
+                    }
+                }
+            }
+
+            String result = answer.toString().trim();
+
+            if (result.isBlank()) {
+                throw new IllegalStateException(
+                        "Gemini returned an empty answer."
+                );
+            }
+
+            // Clean malformed HTML entities in AI-generated text.
+            result = result.replaceAll(
+                    "(?i)\\\\&#x6e;",
+                    "\n"
+            );
+
+            result = result.replaceAll(
+                    "(?i)&#x20;",
+                    " "
+            );
+
+            return result;
+
+        } catch (Exception e) {
+
+            throw new IllegalStateException(
+                    "Could not extract Gemini answer: " + e.getMessage(),
+                    e
+            );
+        }
     }
 
     private String callGroq(JsonNode geminiRequest) {

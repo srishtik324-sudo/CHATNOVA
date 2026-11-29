@@ -1,4 +1,5 @@
 
+
 package com.chatnova.service;
 
 import com.chatnova.model.ChatMessage;
@@ -6,11 +7,14 @@ import com.chatnova.repository.ChatMessageRepository;
 import com.chatnova.repository.ConversationRepository;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 
@@ -19,7 +23,14 @@ public class AIService implements ChatService {
 
     private static final int MAX_HISTORY_TURNS = 6;
     private static final int MAX_OLD_MESSAGE_CHARS = 2500;
-    private static final String MODEL = "gemini-2.5-flash";
+
+    private static final String PRIMARY_MODEL =
+            "gemini-3.8-flash";
+
+    private static final String BACKUP_MODEL =
+            "gemini-3.1-flash-lite";
+
+    private static final int MAX_ATTEMPTS = 2;
 
     private final ChatMessageRepository messageRepository;
     private final ConversationRepository conversationRepository;
@@ -35,14 +46,13 @@ public class AIService implements ChatService {
         this.messageRepository = messageRepository;
         this.conversationRepository = conversationRepository;
         this.objectMapper = objectMapper;
-
         this.apiKey = System.getenv("GEMINI_API_KEY");
 
         SimpleClientHttpRequestFactory requestFactory =
                 new SimpleClientHttpRequestFactory();
 
         requestFactory.setConnectTimeout(Duration.ofSeconds(15));
-        requestFactory.setReadTimeout(Duration.ofSeconds(120));
+        requestFactory.setReadTimeout(Duration.ofSeconds(90));
 
         this.restClient = RestClient.builder()
                 .baseUrl("https://generativelanguage.googleapis.com")
@@ -74,7 +84,6 @@ public class AIService implements ChatService {
 
             var request = objectMapper.createObjectNode();
 
-            // System instructions
             var systemInstruction =
                     request.putObject("systemInstruction");
 
@@ -99,11 +108,11 @@ public class AIService implements ChatService {
 
             var contents = request.putArray("contents");
 
-            // Previous conversation history
             int startIndex = Math.max(
                     0, history.size() - MAX_HISTORY_TURNS);
 
             for (int i = startIndex; i < history.size(); i++) {
+
                 ChatMessage item = history.get(i);
 
                 var userContent = contents.addObject();
@@ -121,30 +130,20 @@ public class AIService implements ChatService {
                                 limitOldMessage(item.getBotResponse()));
             }
 
-            // Current user message
             var currentContent = contents.addObject();
             currentContent.put("role", "user");
             currentContent.putArray("parts")
                     .addObject()
                     .put("text", message);
 
-            // Generation settings
             var generationConfig =
                     request.putObject("generationConfig");
 
             generationConfig.put("temperature", 0.3);
             generationConfig.put("maxOutputTokens", 800);
 
-            // Call Gemini API
-            String result = restClient.post()
-                    .uri("/v1beta/models/" + MODEL + ":generateContent")
-                    .header("x-goog-api-key", apiKey)
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(request)
-                    .retrieve()
-                    .body(String.class);
+            String result = callGeminiWithFallback(request);
 
-            // Read Gemini response
             JsonNode json = objectMapper.readTree(result);
 
             JsonNode parts = json.path("candidates")
@@ -171,7 +170,6 @@ public class AIService implements ChatService {
                         "Gemini returned an empty response.");
             }
 
-            // Save conversation in database
             messageRepository.save(
                     conversationId,
                     new ChatMessage(message, response));
@@ -180,7 +178,148 @@ public class AIService implements ChatService {
 
         } catch (Exception e) {
             throw new RuntimeException(
-                    "Gemini AI failed: " + e.getMessage(), e);
+                    "CHATNOVA AI failed: " + e.getMessage(), e);
+        }
+    }
+
+    private String callGeminiWithFallback(JsonNode request) {
+
+        try {
+            System.out.println(
+                    "Trying primary model: " + PRIMARY_MODEL);
+
+            return callModelWithRetry(PRIMARY_MODEL, request);
+
+        } catch (GeminiTemporaryException primaryError) {
+
+            System.out.println(
+                    "Primary model unavailable. Switching to backup: "
+                            + BACKUP_MODEL);
+
+            try {
+                return callModelWithRetry(BACKUP_MODEL, request);
+
+            } catch (Exception backupError) {
+
+                backupError.addSuppressed(primaryError);
+
+                throw new IllegalStateException(
+                        "Both Gemini models are temporarily unavailable. "
+                                + "Please try again later.",
+                        backupError);
+            }
+        }
+    }
+
+    private String callModelWithRetry(
+            String model,
+            JsonNode request) {
+
+        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+
+            try {
+                return restClient.post()
+                        .uri("/v1beta/models/" + model
+                                + ":generateContent")
+                        .header("x-goog-api-key", apiKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(request)
+                        .exchange((req, res) -> {
+
+                            byte[] bytes = res.getBody().readAllBytes();
+
+                            String responseBody = new String(
+                                    bytes, StandardCharsets.UTF_8);
+
+                            int status = res.getStatusCode().value();
+
+                            if (status < 200 || status >= 300) {
+                                throw new GeminiHttpException(
+                                        status, responseBody);
+                            }
+
+                            return responseBody;
+                        });
+
+            } catch (GeminiHttpException e) {
+
+                boolean temporaryError =
+                        e.status == 429 ||
+                        e.status == 500 ||
+                        e.status == 502 ||
+                        e.status == 503 ||
+                        e.status == 504;
+
+                if (!temporaryError) {
+                    throw e;
+                }
+
+                if (attempt == MAX_ATTEMPTS) {
+                    throw new GeminiTemporaryException(
+                            model + " failed with HTTP "
+                                    + e.status, e);
+                }
+
+                System.out.println(
+                        model + " temporary HTTP error. Retry "
+                                + (attempt + 1));
+
+                waitBeforeRetry(attempt);
+
+            } catch (ResourceAccessException e) {
+
+                if (attempt == MAX_ATTEMPTS) {
+                    throw new GeminiTemporaryException(
+                            model + " connection timed out.", e);
+                }
+
+                System.out.println(
+                        model + " connection timeout. Retry "
+                                + (attempt + 1));
+
+                waitBeforeRetry(attempt);
+            }
+        }
+
+        throw new GeminiTemporaryException(
+                model + " failed after retries.");
+    }
+
+    private void waitBeforeRetry(int attempt) {
+
+        try {
+            Thread.sleep(1000L * attempt);
+
+        } catch (InterruptedException e) {
+
+            Thread.currentThread().interrupt();
+
+            throw new IllegalStateException(
+                    "Gemini retry interrupted.", e);
+        }
+    }
+
+    private static class GeminiHttpException
+            extends RuntimeException {
+
+        private final int status;
+
+        GeminiHttpException(int status, String responseBody) {
+            super("Gemini HTTP " + status + ": " + responseBody);
+            this.status = status;
+        }
+    }
+
+    private static class GeminiTemporaryException
+            extends RuntimeException {
+
+        GeminiTemporaryException(String message) {
+            super(message);
+        }
+
+        GeminiTemporaryException(
+                String message, Throwable cause) {
+            super(message, cause);
         }
     }
 

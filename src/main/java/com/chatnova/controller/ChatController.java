@@ -76,11 +76,13 @@ public class ChatController {
             );
 
         } catch (Exception e) {
-            return ResponseEntity.internalServerError()
-                    .body(Map.of(
-                            "error",
-                            "AI response failed. Please check that Ollama is running."
-                    ));
+           e.printStackTrace();
+
+return ResponseEntity.internalServerError()
+        .body(Map.of(
+                "error",
+                "Gemini AI error: " + e.getMessage()
+        ));
         }
     }
 }

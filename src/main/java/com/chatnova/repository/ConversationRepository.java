@@ -7,7 +7,6 @@ import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Repository;
 
 import java.sql.PreparedStatement;
-import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 
@@ -20,7 +19,7 @@ public class ConversationRepository {
         this.jdbcTemplate = jdbcTemplate;
     }
 
-    // Create a conversation and safely return its generated ID
+    // Create conversation and return generated ID
     public long create(long userId, String title) {
 
         String sql = """
@@ -33,7 +32,7 @@ public class ConversationRepository {
         jdbcTemplate.update(connection -> {
             PreparedStatement ps = connection.prepareStatement(
                 sql,
-                Statement.RETURN_GENERATED_KEYS
+                new String[]{"id"}
             );
 
             ps.setLong(1, userId);
@@ -53,7 +52,6 @@ public class ConversationRepository {
         return key.longValue();
     }
 
-    // Get all conversations belonging to a user
     public List<Map<String, Object>> findByUserId(long userId) {
 
         String sql = """
@@ -66,7 +64,6 @@ public class ConversationRepository {
         return jdbcTemplate.queryForList(sql, userId);
     }
 
-    // Check conversation ownership
     public boolean belongsToUser(
             long conversationId, long userId) {
 
@@ -84,7 +81,6 @@ public class ConversationRepository {
         return count != null && count > 0;
     }
 
-    // Delete a conversation owned by the user
     public int delete(long conversationId, long userId) {
 
         String sql = """
@@ -99,7 +95,6 @@ public class ConversationRepository {
         );
     }
 
-    // Update conversation title
     public void updateTitle(
             long conversationId,
             long userId,

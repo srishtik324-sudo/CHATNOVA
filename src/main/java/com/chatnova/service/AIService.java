@@ -6,6 +6,7 @@ import com.chatnova.repository.ChatMessageRepository;
 import com.chatnova.repository.ConversationRepository;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
@@ -18,11 +19,13 @@ public class AIService implements ChatService {
 
     private static final int MAX_HISTORY_TURNS = 6;
     private static final int MAX_OLD_MESSAGE_CHARS = 2500;
+    private static final String MODEL = "gemini-2.5-flash";
 
     private final ChatMessageRepository messageRepository;
     private final ConversationRepository conversationRepository;
-    private final RestClient restClient;
     private final ObjectMapper objectMapper;
+    private final RestClient restClient;
+    private final String apiKey;
 
     public AIService(
             ChatMessageRepository messageRepository,
@@ -33,14 +36,16 @@ public class AIService implements ChatService {
         this.conversationRepository = conversationRepository;
         this.objectMapper = objectMapper;
 
+        this.apiKey = System.getenv("GEMINI_API_KEY");
+
         SimpleClientHttpRequestFactory requestFactory =
                 new SimpleClientHttpRequestFactory();
 
-        requestFactory.setConnectTimeout(Duration.ofSeconds(5));
-        requestFactory.setReadTimeout(Duration.ofSeconds(180));
+        requestFactory.setConnectTimeout(Duration.ofSeconds(15));
+        requestFactory.setReadTimeout(Duration.ofSeconds(120));
 
         this.restClient = RestClient.builder()
-                .baseUrl("http://localhost:11434")
+                .baseUrl("https://generativelanguage.googleapis.com")
                 .requestFactory(requestFactory)
                 .build();
     }
@@ -52,114 +57,121 @@ public class AIService implements ChatService {
             String message) {
 
         try {
-            // Check conversation ownership
             if (!conversationRepository.belongsToUser(
                     conversationId, userId)) {
                 throw new IllegalArgumentException(
                         "Conversation does not belong to this user.");
             }
 
-            // Load previous conversation messages
+            if (apiKey == null || apiKey.isBlank()) {
+                throw new IllegalStateException(
+                        "GEMINI_API_KEY is not configured.");
+            }
+
             List<ChatMessage> history =
                     messageRepository.findByConversationId(
                             conversationId);
 
             var request = objectMapper.createObjectNode();
 
-            request.put("model", "llama3.2");
-            request.put("stream", false);
-
-            // AI generation settings
-            var options = request.putObject("options");
-            options.put("temperature", 0.3);
-            options.put("num_predict", 800);
-            options.put("num_ctx", 8192);
-
-            var messages = request.putArray("messages");
-
             // System instructions
-            var systemMessage = messages.addObject();
-            systemMessage.put("role", "system");
+            var systemInstruction =
+                    request.putObject("systemInstruction");
 
-            systemMessage.put("content", """
-                    You are CHATNOVA, a helpful and intelligent
-                    general-purpose AI assistant.
+            var systemParts =
+                    systemInstruction.putArray("parts");
 
-                    You help users with:
-                    - C, C++, Java, Python and JavaScript.
-                    - Programming and debugging.
-                    - Data Structures and Algorithms.
-                    - Mathematics and logical reasoning.
-                    - Science and technology.
-                    - College assignments and exam preparation.
-                    - General knowledge and everyday questions.
+            systemParts.addObject().put("text", """
+                    You are CHATNOVA, a helpful general-purpose AI assistant.
 
-                    Follow these instructions:
+                    Help users with programming, C, C++, Java, Python,
+                    JavaScript, mathematics, science, technology,
+                    college assignments, exam preparation and general
+                    knowledge.
 
-                    1. Answer the user's latest question directly.
-                    2. Do not refuse harmless educational questions.
-                    3. Provide complete and working code when requested.
-                    4. Explain code step by step when requested.
-                    5. Include sample output for programming examples.
-                    6. Solve mathematical problems accurately.
-                    7. Use simple and understandable language.
-                    8. Keep simple answers concise.
-                    9. Use previous messages only when relevant.
-                    10. Do not mix information from different chats.
-                    11. Never invent facts about the user.
-                    12. If unsure, clearly say so.
-
-                    Be friendly, accurate and helpful.
+                    Give accurate, clear and understandable answers.
+                    Provide complete code when requested.
+                    Explain step by step when requested.
+                    Keep simple answers concise.
+                    Use previous messages only when relevant.
+                    Never invent facts. If unsure, say so.
                     """);
 
-            // Keep only the latest six conversation turns
+            var contents = request.putArray("contents");
+
+            // Previous conversation history
             int startIndex = Math.max(
                     0, history.size() - MAX_HISTORY_TURNS);
 
             for (int i = startIndex; i < history.size(); i++) {
-
                 ChatMessage item = history.get(i);
 
-                var userMessage = messages.addObject();
-                userMessage.put("role", "user");
-                userMessage.put(
-                        "content",
-                        limitOldMessage(item.getUserMessage()));
+                var userContent = contents.addObject();
+                userContent.put("role", "user");
+                userContent.putArray("parts")
+                        .addObject()
+                        .put("text",
+                                limitOldMessage(item.getUserMessage()));
 
-                var assistantMessage = messages.addObject();
-                assistantMessage.put("role", "assistant");
-                assistantMessage.put(
-                        "content",
-                        limitOldMessage(item.getBotResponse()));
+                var modelContent = contents.addObject();
+                modelContent.put("role", "model");
+                modelContent.putArray("parts")
+                        .addObject()
+                        .put("text",
+                                limitOldMessage(item.getBotResponse()));
             }
 
-            // Add current user message without truncation
-            var currentMessage = messages.addObject();
-            currentMessage.put("role", "user");
-            currentMessage.put("content", message);
+            // Current user message
+            var currentContent = contents.addObject();
+            currentContent.put("role", "user");
+            currentContent.putArray("parts")
+                    .addObject()
+                    .put("text", message);
 
-            // Send request to Ollama
+            // Generation settings
+            var generationConfig =
+                    request.putObject("generationConfig");
+
+            generationConfig.put("temperature", 0.3);
+            generationConfig.put("maxOutputTokens", 800);
+
+            // Call Gemini API
             String result = restClient.post()
-                    .uri("/api/chat")
-                    .header("Content-Type", "application/json")
-                    .body(request.toString())
+                    .uri("/v1beta/models/" + MODEL + ":generateContent")
+                    .header("x-goog-api-key", apiKey)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(request)
                     .retrieve()
                     .body(String.class);
 
-            // Read AI response
+            // Read Gemini response
             JsonNode json = objectMapper.readTree(result);
 
-            String response = json.path("message")
+            JsonNode parts = json.path("candidates")
+                    .path(0)
                     .path("content")
-                    .asText("")
-                    .trim();
+                    .path("parts");
+
+            StringBuilder responseBuilder = new StringBuilder();
+
+            if (parts.isArray()) {
+                for (JsonNode part : parts) {
+                    String text = part.path("text").asText("");
+
+                    if (!text.isBlank()) {
+                        responseBuilder.append(text);
+                    }
+                }
+            }
+
+            String response = responseBuilder.toString().trim();
 
             if (response.isBlank()) {
                 throw new IllegalStateException(
-                        "Ollama returned an empty response.");
+                        "Gemini returned an empty response.");
             }
 
-            // Save conversation
+            // Save conversation in database
             messageRepository.save(
                     conversationId,
                     new ChatMessage(message, response));
@@ -168,7 +180,7 @@ public class AIService implements ChatService {
 
         } catch (Exception e) {
             throw new RuntimeException(
-                    "Local AI failed: " + e.getMessage(), e);
+                    "Gemini AI failed: " + e.getMessage(), e);
         }
     }
 
